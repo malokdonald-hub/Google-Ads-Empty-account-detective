@@ -1,0 +1,224 @@
+/**
+ * Empty Account Detective
+ * Detects dead or empty entities: campaigns with no active ad groups,
+ * ad groups with no ads or keywords, disapproved ads, and zero‑impression keywords.
+ * Sends an HTML report via email.
+ */
+function main() {
+  var RECIPIENT = 'malokdonald@gmail.com';
+  var detective = new EmptyAccountDetective();
+  detective.run();
+
+  var html = detective.generateHtmlReport();
+  MailApp.sendEmail({
+    to: RECIPIENT,
+    subject: '🕵️ Empty Account Detective Report: ' + AdsApp.currentAccount().getName(),
+    htmlBody: html
+  });
+  Logger.log('Report sent to ' + RECIPIENT);
+}
+
+var EmptyAccountDetective = (function() {
+  function EmptyAccountDetective() {
+    this.deadCampaigns = [];           // campaigns with 0 enabled ad groups
+    this.emptyAdGroups = [];           // ad groups with 0 ads or 0 keywords
+    this.disapprovedAds = [];          // ads with status DISAPPROVED
+    this.zeroImpressionKeywords = [];  // keywords with 0 impressions (if history available)
+    this.historyAvailable = false;     // flag if stats are accessible
+    this.totalCampaigns = 0;
+    this.totalAdGroups = 0;
+  }
+
+  EmptyAccountDetective.prototype.run = function() {
+    var self = this;
+
+    // ---- Campaigns & Ad Groups check ----
+    var campaignIterator = AdsApp.campaigns()
+      .withCondition('Status IN ["ENABLED","PAUSED"]')
+      .get();
+    this.totalCampaigns = campaignIterator.totalNumEntities();
+
+    while (campaignIterator.hasNext()) {
+      var campaign = campaignIterator.next();
+      var campaignName = campaign.getName();
+      var enabledAdGroups = [];
+
+      var adGroupIterator = campaign.adGroups()
+        .withCondition('Status = ENABLED')
+        .get();
+
+      while (adGroupIterator.hasNext()) {
+        var adGroup = adGroupIterator.next();
+        enabledAdGroups.push(adGroup);
+        this.totalAdGroups++;
+
+        // Check if ad group has at least one enabled ad and one enabled keyword
+        var adCount = adGroup.ads().withCondition('Status = ENABLED').get().totalNumEntities();
+        var kwCount = adGroup.keywords().withCondition('Status = ENABLED').get().totalNumEntities();
+
+        if (adCount === 0 || kwCount === 0) {
+          this.emptyAdGroups.push({
+            campaign: campaignName,
+            adGroup: adGroup.getName(),
+            adCount: adCount,
+            kwCount: kwCount
+          });
+        }
+      }
+
+      // If campaign has no enabled ad groups, it's dead
+      if (enabledAdGroups.length === 0) {
+        this.deadCampaigns.push({
+          name: campaignName,
+          status: campaign.isEnabled() ? 'Enabled' : 'Paused'
+        });
+      }
+    }
+
+    // ---- Disapproved Ads check ----
+    var adIterator = AdsApp.ads()
+      .withCondition('Status = ENABLED')
+      .withCondition('ApprovalStatus IN [DISAPPROVED]') // Note: only ENABLED ads can be disapproved
+      .get();
+
+    while (adIterator.hasNext()) {
+      var ad = adIterator.next();
+      try {
+        this.disapprovedAds.push({
+          adId: ad.getId(),
+          adType: ad.getType(),
+          headline: ad.getHeadline ? ad.getHeadline() : 'N/A',
+          campaign: ad.getCampaign().getName(),
+          adGroup: ad.getAdGroup().getName()
+        });
+      } catch (e) {
+        // skip if info missing
+      }
+    }
+
+    // ---- Zero Impression Keywords check ----
+    // Try to obtain historical stats. If stats are inaccessible or return 0, skip with comment.
+    try {
+      var statsTest = AdsApp.keywords().withCondition('Status = ENABLED').withLimit(1).get();
+      if (statsTest.hasNext()) {
+        var testKw = statsTest.next();
+        var testStats = testKw.getStatsFor('LAST_30_DAYS');
+        // If we can call getStatsFor without error, history is available
+        this.historyAvailable = true;
+      }
+    } catch (e) {
+      this.historyAvailable = false;
+    }
+
+    if (this.historyAvailable) {
+      var kwIterator = AdsApp.keywords()
+        .withCondition('Status = ENABLED')
+        .get();
+      while (kwIterator.hasNext()) {
+        var kw = kwIterator.next();
+        var stats = kw.getStatsFor('LAST_30_DAYS');
+        if (stats.getImpressions() === 0) {
+          this.zeroImpressionKeywords.push({
+            text: kw.getText(),
+            campaign: kw.getCampaign().getName(),
+            adGroup: kw.getAdGroup().getName()
+          });
+        }
+      }
+    }
+  };
+
+  EmptyAccountDetective.prototype.generateHtmlReport = function() {
+    var account = AdsApp.currentAccount();
+    var date = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+
+    var html = '<html><head><meta charset="utf-8"></head><body style="font-family: Arial, sans-serif;">';
+    html += '<h1 style="color: #4285F4;">🕵️ Empty Account Detective</h1>';
+    html += '<p>Account: <b>' + account.getName() + '</b><br>Date: ' + date + '</p>';
+    html += '<p>Campaigns total: ' + this.totalCampaigns + ', Ad groups total: ' + this.totalAdGroups + '</p>';
+
+    var anythingFound = this.deadCampaigns.length > 0 ||
+                        this.emptyAdGroups.length > 0 ||
+                        this.disapprovedAds.length > 0 ||
+                        (this.historyAvailable && this.zeroImpressionKeywords.length > 0);
+
+    if (!anythingFound) {
+      html += '<h2 style="color:#0d904f;">✅ All clean! No dead or empty entities detected.</h2>';
+      if (!this.historyAvailable) {
+        html += '<p><small>Historical data not accessible – zero‑impression keyword check skipped.</small></p>';
+      }
+    } else {
+      // Dead Campaigns
+      if (this.deadCampaigns.length > 0) {
+        html += '<h2 style="color:#d93025;">🔴 Dead Campaigns (no active ad groups)</h2><ul>';
+        for (var i = 0; i < this.deadCampaigns.length; i++) {
+          var dc = this.deadCampaigns[i];
+          html += '<li><b>' + dc.name + '</b> (' + dc.status + ')</li>';
+        }
+        html += '</ul>';
+      }
+
+      // Empty Ad Groups
+      if (this.emptyAdGroups.length > 0) {
+        html += '<h2 style="color:#e37400;">🟠 Empty Ad Groups (missing ads or keywords)</h2>';
+        html += '<table border="1" cellpadding="5" cellspacing="0" style="border-collapse:collapse;">';
+        html += '<tr style="background:#ddd;"><th>Campaign</th><th>Ad Group</th><th>Ads</th><th>Keywords</th></tr>';
+        for (var j = 0; j < this.emptyAdGroups.length; j++) {
+          var eg = this.emptyAdGroups[j];
+          html += '<tr>';
+          html += '<td>' + eg.campaign + '</td>';
+          html += '<td>' + eg.adGroup + '</td>';
+          html += '<td>' + eg.adCount + '</td>';
+          html += '<td>' + eg.kwCount + '</td>';
+          html += '</tr>';
+        }
+        html += '</table>';
+      }
+
+      // Disapproved Ads
+      if (this.disapprovedAds.length > 0) {
+        html += '<h2 style="color:#d93025;">🚫 Disapproved Ads</h2>';
+        html += '<table border="1" cellpadding="5" cellspacing="0" style="border-collapse:collapse;">';
+        html += '<tr style="background:#ddd;"><th>Campaign</th><th>Ad Group</th><th>Ad ID</th><th>Headline</th></tr>';
+        for (var k = 0; k < this.disapprovedAds.length; k++) {
+          var da = this.disapprovedAds[k];
+          html += '<tr>';
+          html += '<td>' + da.campaign + '</td>';
+          html += '<td>' + da.adGroup + '</td>';
+          html += '<td>' + da.adId + '</td>';
+          html += '<td>' + da.headline + '</td>';
+          html += '</tr>';
+        }
+        html += '</table>';
+      }
+
+      // Zero Impression Keywords
+      if (this.historyAvailable && this.zeroImpressionKeywords.length > 0) {
+        html += '<h2 style="color:#e37400;">🔎 Keywords with 0 impressions (last 30 days)</h2>';
+        html += '<p>These keywords may be too restrictive or have low search volume.</p>';
+        html += '<table border="1" cellpadding="5" cellspacing="0" style="border-collapse:collapse;">';
+        html += '<tr style="background:#ddd;"><th>Keyword</th><th>Campaign</th><th>Ad Group</th></tr>';
+        for (var m = 0; m < this.zeroImpressionKeywords.length; m++) {
+          var zk = this.zeroImpressionKeywords[m];
+          html += '<tr>';
+          html += '<td>' + zk.text + '</td>';
+          html += '<td>' + zk.campaign + '</td>';
+          html += '<td>' + zk.adGroup + '</td>';
+          html += '</tr>';
+        }
+        html += '</table>';
+      }
+
+      // If history was unavailable, mention it
+      if (!this.historyAvailable) {
+        html += '<p><small>Historical data not accessible – zero‑impression keyword check skipped.</small></p>';
+      }
+    }
+
+    html += '<hr><p style="color:#666; font-size:12px;">Generated by Empty Account Detective script.</p>';
+    html += '</body></html>';
+    return html;
+  };
+
+  return EmptyAccountDetective;
+})();
